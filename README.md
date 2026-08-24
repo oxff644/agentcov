@@ -39,11 +39,24 @@ Install Codex hooks:
 agentcov install-codex-hooks --user
 ```
 
+Install Claude Code hooks:
+
+```sh
+agentcov install-claude-hooks --user
+```
+
 For a repo-local install instead:
 
 ```sh
 agentcov install-codex-hooks --repo
+agentcov install-claude-hooks --repo
 ```
+
+Codex hooks are written to `~/.codex/hooks.json` (or `.codex/hooks.json`);
+Claude Code hooks are merged into `~/.claude/settings.json` (or
+`.claude/settings.json`). Both installers preserve unrelated configuration,
+back up the file before writing, and have matching `uninstall-*-hooks`
+commands.
 
 Backfill an existing session:
 
@@ -81,6 +94,9 @@ genhtml agentcov.info --output-directory coverage-html
 ## What It Captures
 
 - Codex hook payloads from `Bash`, `apply_patch`, and MCP tools.
+- Claude Code hook payloads from `Bash`, `Read`, `Grep`, and MCP tools, using
+  the same translation layer as transcript backfill, so live events get the
+  same grep attribution and read-result capping.
 - Codex, Claude Code, and Pi transcript backfill from session id or JSONL path.
   Pi child sessions linked by `parentSession` are included when backfilling a
   Pi session path.
@@ -100,6 +116,12 @@ produced no visible output are recorded as unknown. Reads that cannot be
 attributed (for example a path outside the repository) are recorded as unknown
 events instead of being dropped. Corrupt or newer-versioned lines in
 `events.jsonl` are skipped and disclosed in reports instead of failing them.
+
+Live hook events anchor each read range to a digest of the exact lines read.
+When those lines later change, reports downgrade the affected lines to `low`
+confidence and mark the range `content_changed`, so coverage distinguishes
+"read this code" from "read an older version of this code". Backfilled
+transcripts cannot recover historical content and carry no anchors.
 
 Events record the parser version that produced them. Re-backfilling a
 transcript after a parser upgrade replaces that tool call's older events in
@@ -149,7 +171,10 @@ you want a durable audit artifact.
 ## Privacy
 
 By default, `agentcov` stores commands, paths, line ranges, timestamps, session and
-tool ids, agent names, and task attribution. Backfilled transcripts may include
+tool ids, agent names, and task attribution. Common credential shapes in
+commands (bearer tokens, `sk-`/`ghp_`-style keys, AWS access key ids, and
+`token=...`/`api_key=...` pairs) are replaced with `[REDACTED]` before events
+are stored, so they do not reach the event log or any report. Backfilled transcripts may include
 the agent's prompt or task label in `task_path` so reports can explain why a
 line was inspected. It does not store raw tool output or source snippets in the
 event log.
