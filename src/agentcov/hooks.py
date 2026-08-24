@@ -10,14 +10,17 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from .aggregate import build_coverage
+from .claude_transcript import payload_from_claude_hook
 from .config import AgentcovConfig, load_config
-from .git import find_repo_root
-from .models import CoverageEvent, ParsedObservation, now_iso
-from .parser import parse_direct_tool_input, parse_shell_command
-from .storage import append_events, load_events, storage_dir, write_coverage_json
+from .git import file_lines, find_repo_root, line_range_digest
+from .models import CoverageEvent, LineRange, ParsedObservation, now_iso
+from .parser import PARSER_VERSION, parse_direct_tool_input, parse_shell_command
+from .paths import redact_secrets
+from .storage import append_events, load_events_with_errors, storage_dir, write_coverage_json
 
 AGENTCOV_HOOK_COMMANDS = {
     "agentcov hook post-tool-use",
+    "agentcov hook post-tool-use --agent claude",
     "agentcov hook pre-tool-use",
     "agentcov hook stop",
 }
@@ -78,11 +81,38 @@ def events_from_payload(
     return root, events
 
 
-def run_post_tool_use(payload: dict[str, Any]) -> int:
-    root, events = events_from_payload(payload, source="codex-post-tool-use")
+def run_post_tool_use(payload: dict[str, Any], *, agent: str = "codex") -> int:
+    if agent == "claude":
+        normalized = payload_from_claude_hook(payload)
+        if normalized is None:
+            return 0
+        payload = normalized
+    root, events = events_from_payload(payload, source=f"{agent}-post-tool-use", agent=agent)
+    # Live hooks run while the read is fresh, so the exact content read can be
+    # anchored; backfilled transcripts cannot claim this and carry no digests.
+    events = [_anchor_event_content(event, root) for event in events]
     if events:
         append_events(events, root=root)
     return len(events)
+
+
+def _anchor_event_content(event: CoverageEvent, root: Path) -> CoverageEvent:
+    if event.kind != "read" or not event.file or not event.ranges:
+        return event
+    lines = file_lines(root / event.file)
+    if lines is None:
+        return event
+    event.ranges = [
+        LineRange(
+            start=line_range.start,
+            end=line_range.end,
+            confidence=line_range.confidence,
+            weight=line_range.weight,
+            digest=line_range_digest(lines, line_range.start, line_range.end),
+        )
+        for line_range in (item.normalized() for item in event.ranges)
+    ]
+    return event
 
 
 def run_pre_tool_use(payload: dict[str, Any]) -> str:
@@ -96,8 +126,8 @@ def run_stop(payload: dict[str, Any] | None = None) -> Path:
     cwd = _payload_cwd(payload, payload.get("tool_input") or {})
     root = find_repo_root(cwd)
     cfg = load_config(root)
-    events = load_events(root=root, config=cfg)
-    coverage = build_coverage(root=root, events=events, config=cfg)
+    events, parse_errors = load_events_with_errors(root=root, config=cfg)
+    coverage = build_coverage(root=root, events=events, config=cfg, parse_errors=parse_errors)
     coverage_file = write_coverage_json(coverage, root=root, config=cfg)
     _write_auto_reports(coverage, root=root, config=cfg)
     return coverage_file
@@ -146,6 +176,39 @@ def codex_hooks_config() -> dict[str, Any]:
     }
 
 
+def claude_hooks_config() -> dict[str, Any]:
+    # PreToolUse is deliberately not installed for Claude Code: agentcov's
+    # pre-tool-use hook is a reserved no-op, so installing it would only add
+    # latency to every tool call.
+    return {
+        "hooks": {
+            "PostToolUse": [
+                {
+                    "matcher": "Bash|Read|Grep|mcp__.*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "agentcov hook post-tool-use --agent claude",
+                            "timeout": 30,
+                        }
+                    ],
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "agentcov hook stop",
+                            "timeout": 30,
+                        }
+                    ]
+                }
+            ],
+        }
+    }
+
+
 def install_codex_hooks(
     *,
     target: str,
@@ -154,14 +217,7 @@ def install_codex_hooks(
     dry_run: bool = False,
 ) -> tuple[Path, dict[str, Any], bool]:
     path = _hooks_file_path(target=target, cwd=cwd, force=force)
-    existing = _read_json_file(path)
-    merged = _merge_hooks(existing, codex_hooks_config())
-    changed = merged != existing
-    if not dry_run and changed:
-        _backup_file(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path, merged, changed
+    return _write_merged_hooks(path, codex_hooks_config(), dry_run=dry_run)
 
 
 def uninstall_codex_hooks(
@@ -172,6 +228,45 @@ def uninstall_codex_hooks(
     dry_run: bool = False,
 ) -> tuple[Path, dict[str, Any], bool]:
     path = _hooks_file_path(target=target, cwd=cwd, force=force)
+    return _write_removed_hooks(path, dry_run=dry_run)
+
+
+def install_claude_hooks(
+    *,
+    target: str,
+    cwd: Path,
+    force: bool = False,
+    dry_run: bool = False,
+) -> tuple[Path, dict[str, Any], bool]:
+    path = _claude_settings_path(target=target, cwd=cwd, force=force)
+    return _write_merged_hooks(path, claude_hooks_config(), dry_run=dry_run)
+
+
+def uninstall_claude_hooks(
+    *,
+    target: str,
+    cwd: Path,
+    force: bool = False,
+    dry_run: bool = False,
+) -> tuple[Path, dict[str, Any], bool]:
+    path = _claude_settings_path(target=target, cwd=cwd, force=force)
+    return _write_removed_hooks(path, dry_run=dry_run)
+
+
+def _write_merged_hooks(
+    path: Path, addition: dict[str, Any], *, dry_run: bool
+) -> tuple[Path, dict[str, Any], bool]:
+    existing = _read_json_file(path)
+    merged = _merge_hooks(existing, addition)
+    changed = merged != existing
+    if not dry_run and changed:
+        _backup_file(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path, merged, changed
+
+
+def _write_removed_hooks(path: Path, *, dry_run: bool) -> tuple[Path, dict[str, Any], bool]:
     existing = _read_json_file(path)
     updated = _remove_agentcov_hooks(existing)
     changed = updated != existing
@@ -274,11 +369,23 @@ def _hooks_file_path(*, target: str, cwd: Path, force: bool) -> Path:
     if target == "user":
         return Path.home() / ".codex" / "hooks.json"
     if target == "repo":
-        root = find_repo_root(cwd)
-        if root == cwd.resolve() and not (root / ".git").exists() and not force:
-            raise ValueError("repo-local hook install requires a git root; pass --force to use cwd")
-        return root / ".codex" / "hooks.json"
+        return _repo_hook_root(cwd, force=force) / ".codex" / "hooks.json"
     raise ValueError(f"unknown hook target: {target}")
+
+
+def _claude_settings_path(*, target: str, cwd: Path, force: bool) -> Path:
+    if target == "user":
+        return Path.home() / ".claude" / "settings.json"
+    if target == "repo":
+        return _repo_hook_root(cwd, force=force) / ".claude" / "settings.json"
+    raise ValueError(f"unknown hook target: {target}")
+
+
+def _repo_hook_root(cwd: Path, *, force: bool) -> Path:
+    root = find_repo_root(cwd)
+    if root == cwd.resolve() and not (root / ".git").exists() and not force:
+        raise ValueError("repo-local hook install requires a git root; pass --force to use cwd")
+    return root
 
 
 def _read_json_file(path: Path) -> dict[str, Any]:
@@ -388,7 +495,9 @@ def _event_from_observation(
         agent=agent,
         source=source,
         tool_name=tool_name,
-        command=command,
+        # Redact before storage so events.jsonl and every report stay shareable,
+        # and before identity is computed so backfill dedupe sees stable commands.
+        command=redact_secrets(command),
         file=observation.file,
         ranges=observation.ranges,
         kind=observation.kind,
@@ -403,6 +512,7 @@ def _event_from_observation(
             if item
         ],
         reason=observation.reason,
+        parser_version=PARSER_VERSION,
     )
 
 

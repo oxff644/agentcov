@@ -41,27 +41,56 @@ def payloads_from_claude_records(records: list[dict[str, Any]]) -> list[dict[str
     for tool_use in tool_uses:
         payload = dict(tool_use.payload)
         result = _matching_claude_result(tool_use, results_by_tool_use_id, results_by_parent_uuid)
-        if result is not None:
-            tool_response = _normalize_claude_grep_response(payload, result.value)
-            tool_input = _cap_claude_read_input(
-                payload.get("tool_name"),
-                payload.get("tool_input"),
-                result,
-            )
-            if tool_input is None:
-                continue
-            payload["tool_response"] = tool_response
-            payload["tool_input"] = tool_input
-        else:
-            tool_input = _unpaired_claude_tool_input(
-                payload.get("tool_name"),
-                payload.get("tool_input"),
-            )
-            if tool_input is None:
-                continue
-            payload["tool_input"] = tool_input
-        payloads.append(payload)
+        finalized = _finalize_claude_payload(payload, result)
+        if finalized is not None:
+            payloads.append(finalized)
     return payloads
+
+
+def payload_from_claude_hook(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Translate a live Claude Code hook payload into the shared payload shape.
+
+    Applies the same Grep-to-command translation and read-result capping as
+    transcript backfill, so live hooks and replay stay one pipeline. Returns
+    None when the call should record nothing (errored or unbounded read).
+    """
+    tool_name = _string(payload.get("tool_name"))
+    normalized = dict(payload)
+    normalized["tool_input"] = _claude_tool_input(tool_name, payload.get("tool_input"))
+    raw_response = payload.get("tool_response")
+    result = None
+    if raw_response is not None:
+        result = _ClaudeToolResult(
+            tool_use_id=None,
+            value=raw_response,
+            is_error=_looks_like_claude_error(raw_response),
+        )
+    return _finalize_claude_payload(normalized, result)
+
+
+def _finalize_claude_payload(
+    payload: dict[str, Any], result: _ClaudeToolResult | None
+) -> dict[str, Any] | None:
+    if result is not None:
+        tool_response = _normalize_claude_grep_response(payload, result.value)
+        tool_input = _cap_claude_read_input(
+            payload.get("tool_name"),
+            payload.get("tool_input"),
+            result,
+        )
+        if tool_input is None:
+            return None
+        payload["tool_response"] = tool_response
+        payload["tool_input"] = tool_input
+    else:
+        tool_input = _unpaired_claude_tool_input(
+            payload.get("tool_name"),
+            payload.get("tool_input"),
+        )
+        if tool_input is None:
+            return None
+        payload["tool_input"] = tool_input
+    return payload
 
 
 def looks_like_claude_transcript(records: list[dict[str, Any]]) -> bool:

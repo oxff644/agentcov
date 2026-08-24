@@ -13,17 +13,19 @@ from .backfill import backfill_session
 from .config import load_config
 from .git import find_repo_root
 from .hooks import (
+    install_claude_hooks,
     install_codex_hooks,
     read_hook_payload,
     run_post_tool_use,
     run_pre_tool_use,
     run_stop,
+    uninstall_claude_hooks,
     uninstall_codex_hooks,
 )
 from .importers import import_agent_coverage
 from .models import CoverageEvent
 from .report import summary_text, unread_text, write_gcov, write_html, write_lcov
-from .storage import append_events, load_events, write_coverage_json
+from .storage import append_events, load_events_with_errors, write_coverage_json
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,9 +66,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     uninstall.set_defaults(func=_cmd_uninstall)
 
-    hook = subparsers.add_parser("hook", help="Codex hook entry points")
+    install_claude = subparsers.add_parser(
+        "install-claude-hooks", help="Install Claude Code hook commands"
+    )
+    _add_target_flags(install_claude)
+    install_claude.add_argument(
+        "--dry-run", action="store_true", help="Print merged settings JSON only"
+    )
+    install_claude.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow repo-local install outside git",
+    )
+    install_claude.set_defaults(func=_cmd_install_claude)
+
+    uninstall_claude = subparsers.add_parser(
+        "uninstall-claude-hooks", help="Remove agentcov Claude Code hooks"
+    )
+    _add_target_flags(uninstall_claude)
+    uninstall_claude.add_argument(
+        "--dry-run", action="store_true", help="Print updated settings JSON only"
+    )
+    uninstall_claude.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow repo-local uninstall outside git",
+    )
+    uninstall_claude.set_defaults(func=_cmd_uninstall_claude)
+
+    hook = subparsers.add_parser("hook", help="Agent hook entry points")
     hook_sub = hook.add_subparsers(dest="hook_command", required=True)
     post = hook_sub.add_parser("post-tool-use")
+    post.add_argument(
+        "--agent",
+        choices=["codex", "claude"],
+        default="codex",
+        help="Which agent's payload shape to expect",
+    )
     post.set_defaults(func=_cmd_hook_post_tool_use)
     pre = hook_sub.add_parser("pre-tool-use")
     pre.set_defaults(func=_cmd_hook_pre_tool_use)
@@ -149,10 +185,37 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_install_claude(args: argparse.Namespace) -> int:
+    path, merged, changed = install_claude_hooks(
+        target=_target(args),
+        cwd=_cwd(args),
+        force=args.force,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        print(json.dumps(merged, indent=2, sort_keys=True))
+    else:
+        print(f"{path}: {'updated' if changed else 'already installed'}")
+    return 0
+
+
+def _cmd_uninstall_claude(args: argparse.Namespace) -> int:
+    path, updated, changed = uninstall_claude_hooks(
+        target=_target(args),
+        cwd=_cwd(args),
+        force=args.force,
+        dry_run=args.dry_run,
+    )
+    if args.dry_run:
+        print(json.dumps(updated, indent=2, sort_keys=True))
+    else:
+        print(f"{path}: {'updated' if changed else 'no agentcov hooks found'}")
+    return 0
+
+
 def _cmd_hook_post_tool_use(args: argparse.Namespace) -> int:
-    _ = args
     payload = read_hook_payload()
-    count = run_post_tool_use(payload)
+    count = run_post_tool_use(payload, agent=args.agent)
     if count:
         print(f"recorded {count} agentcov event(s)", file=sys.stderr)
     return 0
@@ -236,8 +299,13 @@ def _cmd_import(args: argparse.Namespace) -> int:
 def _coverage(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
     root = find_repo_root(args.root or Path.cwd())
     cfg = load_config(root)
-    events = load_events(root=root, config=cfg)
-    return root, build_coverage(root=root, events=events, config=cfg)
+    events, parse_errors = load_events_with_errors(root=root, config=cfg)
+    if parse_errors:
+        print(
+            f"agentcov: warning: skipped {len(parse_errors)} unreadable event line(s)",
+            file=sys.stderr,
+        )
+    return root, build_coverage(root=root, events=events, config=cfg, parse_errors=parse_errors)
 
 
 def _resolve_output(root: Path, path: Path) -> Path:
